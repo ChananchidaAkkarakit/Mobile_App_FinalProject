@@ -1,12 +1,13 @@
 import 'package:flutter/material.dart';
-//import 'package:mobile_app/feature/student/home/home_screen.dart';
 import 'app/app.dart';
+import 'core/supabase_client.dart';
 
-
-void main() {
-  //runApp(const MaterialApp(home: HomeScreen()));
-  runApp(MyApp());
+Future<void> main() async {
+  WidgetsFlutterBinding.ensureInitialized();
+  await SB.init();        // ✅ init Supabase ก่อน
+  runApp(const MyApp());  // ✅ ใช้ MyApp ที่คุณประกาศใน app/app.dart
 }
+
 
 
 // class MyApp extends StatelessWidget {

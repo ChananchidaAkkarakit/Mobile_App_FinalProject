@@ -14,7 +14,7 @@ class ForgetPasswordScreen extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      backgroundColor: Colors.white,
+      backgroundColor: const Color(0xFFFFFEF9),
       body: SafeArea(
         child: Padding(
           padding: const EdgeInsets.only(top: 30, left: 25, right: 25),

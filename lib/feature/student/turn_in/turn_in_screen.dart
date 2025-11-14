@@ -6,9 +6,12 @@ import 'package:mobile_app/feature/student/home/home_screen.dart';
 import 'package:url_launcher/url_launcher.dart';
 import 'package:flutter_svg/flutter_svg.dart';
 import 'package:mobile_app/feature/student/qrcode_from/FormPage_screen.dart';
+import 'package:supabase_flutter/supabase_flutter.dart';
+import 'dart:async';
+import 'dart:io';
 
 class TurnInScreen extends StatefulWidget {
-  final String? errorMessage; // ✅ เพิ่มตรงนี้
+  final String? errorMessage;
 
   const TurnInScreen({Key? key, this.errorMessage}) : super(key: key);
 
@@ -22,13 +25,16 @@ class _TurnInScreenState extends State<TurnInScreen>
   QRViewController? controller;
   String? qrText;
 
+  // ฟังสตรีมครั้งเดียวพอ
+  StreamSubscription<Barcode>? _scanSub;
+  bool _handling = false; // กันยิงซ้ำ
+
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     _requestCameraPermission();
 
-    // แสดง Alert ถ้ามี errorMessage
     if (widget.errorMessage != null) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         showDialog(
@@ -49,10 +55,68 @@ class _TurnInScreenState extends State<TurnInScreen>
   }
 
   @override
+  void reassemble() {
+    super.reassemble();
+    if (Platform.isAndroid) {
+      controller?.pauseCamera();
+    }
+    controller?.resumeCamera();
+    // ไม่ต้อง subscribe ใหม่
+  }
+  @override
   void dispose() {
-    WidgetsBinding.instance.removeObserver(this); // ลบ observer
+    WidgetsBinding.instance.removeObserver(this);
+    // ✅ ยกเลิกการฟังสตรีมก่อน
+    _scanSub?.cancel();
     controller?.dispose();
     super.dispose();
+  }
+
+
+  Future<void> _onScan(Barcode scanData) async {
+    if (_handling) return;
+    final scanned = scanData.code?.trim();
+    if (scanned == null || scanned.isEmpty) return;
+    _handling = true;
+
+    // --- แปลงค่าเป็น qrValue ตามเดิม ---
+    final uri = Uri.tryParse(scanned);
+    String qrValue;
+    if (uri != null && (uri.hasQuery || scanned.startsWith('http'))) {
+      qrValue =
+          (uri.queryParameters['id'] ??
+                  uri.queryParameters['qr'] ??
+                  uri.queryParameters['value'] ??
+                  '')
+              .trim();
+      if (qrValue.isEmpty) qrValue = scanned.trim();
+    } else {
+      qrValue = scanned.trim();
+    }
+    if (RegExp(r'^[Tt]\d+$').hasMatch(qrValue)) {
+      qrValue = qrValue.toUpperCase();
+    }
+
+    // --- ตัดสตรีม + ปิดและคืนทรัพยากรกล้อง ---
+    try {
+      await _scanSub?.cancel();
+    } catch (_) {}
+    _scanSub = null;
+    try {
+      await controller?.stopCamera();
+    } catch (_) {}
+    try {
+      controller?.dispose();
+    } catch (_) {}
+    controller = null;
+
+    if (!mounted) return;
+
+    // ไปหน้าแบบแทนที่ (หน้า Scan ถูก dispose → ไม่เหลือกล้องค้าง)
+    Navigator.pushReplacement(
+      context,
+      MaterialPageRoute(builder: (_) => FormPage(id: qrValue)),
+    );
   }
 
   @override
@@ -61,8 +125,10 @@ class _TurnInScreenState extends State<TurnInScreen>
     if (controller != null) {
       if (state == AppLifecycleState.paused) {
         controller!.pauseCamera();
+        // ไม่แตะสตรีม
       } else if (state == AppLifecycleState.resumed) {
         controller!.resumeCamera();
+        // ไม่ subscribe ใหม่
       }
     }
   }
@@ -74,74 +140,17 @@ class _TurnInScreenState extends State<TurnInScreen>
     }
   }
 
-  void _onQRViewCreated(QRViewController controller) {
+    void _onQRViewCreated(QRViewController controller) {
     this.controller = controller;
-    controller.scannedDataStream.listen((scanData) {
-      if (qrText == null) {
-        setState(() {
-          qrText = scanData.code;
-        });
 
-        controller.pauseCamera();
+    // กันฟังซ้ำ: ถ้ามี sub เก่าอยู่ให้ยกเลิกก่อน
+    _scanSub?.cancel();
 
-        final scanned = qrText!;
-
-        // ✅ แปลงเป็น URI แล้วดึง id จาก query parameters
-        final uri = Uri.tryParse(scanned);
-        final id = uri?.queryParameters['id'];
-
-        if (id != null) {
-          Navigator.push(
-            context,
-            MaterialPageRoute(builder: (context) => FormPage(id: id)),
-          ).then((_) {
-            controller.resumeCamera();
-            setState(() => qrText = null);
-          });
-        } else {
-          // fallback: ถ้าไม่ใช่ลิงก์ query ก็ใช้ค่าดิบตรง ๆ (เช่น QR เขียนแค่ "01")
-          Navigator.push(
-            context,
-            MaterialPageRoute(builder: (context) => FormPage(id: scanned)),
-          ).then((_) {
-            controller.resumeCamera();
-            setState(() => qrText = null);
-          });
-        }
-      }
+    // ฟังสตรีมแล้วส่งงานต่อให้ _onScan จัดการ
+    _scanSub = controller.scannedDataStream.listen((scanData) {
+      _onScan(scanData); // _onScan เป็น async ก็ไม่เป็นไร ให้มันจัดการเอง
     });
   }
-
-  // Future<void> _launchURL(String url) async {
-  //   if (!url.startsWith('http://') && !url.startsWith('https://')) {
-  //     url = 'https://$url';
-  //   }
-
-  //   final Uri uri = Uri.parse(url);
-  //   if (await canLaunchUrl(uri)) {
-  //     try {
-  //       bool launched = await launchUrl(
-  //         uri,
-  //         mode: LaunchMode.externalApplication,
-  //       );
-  //       if (!launched) {
-  //         if (!await launchUrl(uri, mode: LaunchMode.platformDefault)) {
-  //           ScaffoldMessenger.of(context).showSnackBar(
-  //             SnackBar(content: Text('ไม่สามารถเปิดลิงก์ได้: $url')),
-  //           );
-  //         }
-  //       }
-  //     } catch (e) {
-  //       ScaffoldMessenger.of(context).showSnackBar(
-  //         SnackBar(content: Text('เกิดข้อผิดพลาดในการเปิดลิงก์: $e')),
-  //       );
-  //     }
-  //   } else {
-  //     ScaffoldMessenger.of(
-  //       context,
-  //     ).showSnackBar(SnackBar(content: Text('ไม่รองรับ URL: $url')));
-  //   }
-  // }
 
   @override
   Widget build(BuildContext context) {
@@ -188,9 +197,12 @@ class _TurnInScreenState extends State<TurnInScreen>
                   child: Stack(
                     alignment: Alignment.center,
                     children: [
-                      QRView( 
+                      QRView(
                         key: qrKey,
                         onQRViewCreated: _onQRViewCreated,
+                        formatsAllowed: const [
+                          BarcodeFormat.qrcode,
+                        ], // ลดภาระดีโคด
                         overlay: QrScannerOverlayShape(
                           borderColor: Colors.transparent,
                           borderRadius: 0,
@@ -201,7 +213,7 @@ class _TurnInScreenState extends State<TurnInScreen>
                         ),
                       ),
 
-                      // วาง SVG กรอบไว้ตรงกลาง
+                      // กรอบ SVG ทับไว้
                       SizedBox(
                         width: 450,
                         height: 450,

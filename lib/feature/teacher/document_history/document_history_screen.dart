@@ -38,13 +38,14 @@ class DocumentHistoryScreen extends StatelessWidget {
                         (route) => false,
                       );
                     } else if (fromScreen == 'monitoring') {
-                      Navigator.pushAndRemoveUntil(
-                        context,
-                        MaterialPageRoute(
-                          builder: (context) => const MonitoringScreen(),
-                        ),
-                        (route) => false,
-                      );
+                      // Navigator.pushAndRemoveUntil(
+                      //   context,
+                      //   MaterialPageRoute(
+                      //     builder: (context) => const MonitoringScreen(),
+                      //   ),
+                      //   (route) => false,
+                      // );
+                      Navigator.pop(context);
                     } else {
                       Navigator.pop(context);
                     }

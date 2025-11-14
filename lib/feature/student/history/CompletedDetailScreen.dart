@@ -3,28 +3,49 @@ import 'package:google_fonts/google_fonts.dart';
 import 'package:flutter_svg/flutter_svg.dart';
 import 'package:mobile_app/feature/student/home/home_screen.dart';
 
-class CompletedScreen extends StatelessWidget {
+class CompletedDetailScreen extends StatelessWidget {
   final String subject;
   final String teacherName;
   final DateTime submittedAt;
 
-  CompletedScreen({
-    Key? key,
-    this.subject = 'Computer Engineering',
-    this.teacherName = 'สมรรถชัย จันทรัตน์',
-    DateTime? submitted,
-  }) : submittedAt = submitted ?? DateTime.now(),
-       super(key: key);
+  const CompletedDetailScreen({
+    super.key,
+    required this.subject,
+    required this.teacherName,
+    required this.submittedAt,
+  });
+
+  String _formatDateTime(DateTime dateTime) {
+    const weekdays = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
+    const months = [
+      'Jan',
+      'Feb',
+      'Mar',
+      'Apr',
+      'May',
+      'Jun',
+      'Jul',
+      'Aug',
+      'Sep',
+      'Oct',
+      'Nov',
+      'Dec',
+    ];
+    final day = weekdays[dateTime.weekday - 1];
+    final month = months[dateTime.month - 1];
+    return '$day, ${dateTime.day.toString().padLeft(2, '0')} $month ${dateTime.year} , '
+        '${dateTime.hour.toString().padLeft(2, '0')}:${dateTime.minute.toString().padLeft(2, '0')}';
+  }
 
   @override
   Widget build(BuildContext context) {
+    // ✅ ใช้ UI เดิมทุกจุด
     return Scaffold(
       backgroundColor: Colors.white,
       body: SafeArea(
         child: Padding(
           padding: const EdgeInsets.only(top: 30, left: 25, right: 25),
           child: Column(
-            mainAxisSize: MainAxisSize.max,
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               Center(
@@ -41,6 +62,8 @@ class CompletedScreen extends StatelessWidget {
                 ),
               ),
               const SizedBox(height: 50),
+
+              // ===== การ์ดบน (เดิม) =====
               Container(
                 decoration: BoxDecoration(
                   border: Border.all(color: const Color(0xFFCBDCEB), width: 2),
@@ -50,7 +73,6 @@ class CompletedScreen extends StatelessWidget {
                   horizontal: 20,
                   vertical: 20,
                 ),
-                // margin: const EdgeInsets.symmetric(horizontal: 2),
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.center,
                   children: [
@@ -137,6 +159,7 @@ class CompletedScreen extends StatelessWidget {
                   ],
                 ),
               ),
+
               const Spacer(),
               Padding(
                 padding: const EdgeInsets.symmetric(vertical: 16),
@@ -145,13 +168,18 @@ class CompletedScreen extends StatelessWidget {
                   height: 45,
                   child: ElevatedButton(
                     onPressed: () {
-                      Navigator.pushAndRemoveUntil(
-                        context,
-                        MaterialPageRoute(
-                          builder: (context) => const StudentHomeScreen(),
-                        ),
-                        (route) => false,
-                      );
+                      // ถ้าย้อนกลับได้ ให้ pop กลับหน้าก่อน
+                      if (Navigator.of(context).canPop()) {
+                        Navigator.of(context).pop();
+                      } else {
+                        // เผื่อถูกเปิดเป็นหน้าแรก (ไม่มีสแต็ก) ค่อยกลับ Home แทน
+                        Navigator.of(context).pushAndRemoveUntil(
+                          MaterialPageRoute(
+                            builder: (_) => const StudentHomeScreen(),
+                          ),
+                          (route) => false,
+                        );
+                      }
                     },
                     style: ElevatedButton.styleFrom(
                       backgroundColor: const Color(0xFFCBDCEB),
@@ -169,12 +197,16 @@ class CompletedScreen extends StatelessWidget {
                             'assets/icons/arrow_filled.svg',
                             width: 16,
                             height: 32,
-                            color: const Color(0xFF133E87),
+                            // color: const Color(0xFF133E87), // deprecated
+                            colorFilter: const ColorFilter.mode(
+                              Color(0xFF133E87),
+                              BlendMode.srcIn,
+                            ),
                           ),
                         ),
                         const SizedBox(width: 8),
                         Text(
-                          'Return to Home Page',
+                          'Back',
                           style: GoogleFonts.inter(
                             fontSize: 14,
                             fontStyle: FontStyle.italic,
@@ -193,27 +225,5 @@ class CompletedScreen extends StatelessWidget {
         ),
       ),
     );
-  }
-
-  String _formatDateTime(DateTime dateTime) {
-    const weekdays = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
-    const months = [
-      'Jan',
-      'Feb',
-      'Mar',
-      'Apr',
-      'May',
-      'Jun',
-      'Jul',
-      'Aug',
-      'Sep',
-      'Oct',
-      'Nov',
-      'Dec',
-    ];
-    final day = weekdays[dateTime.weekday - 1];
-    final month = months[dateTime.month - 1];
-    return '$day, ${dateTime.day.toString().padLeft(2, '0')} $month ${dateTime.year} , '
-        '${dateTime.hour.toString().padLeft(2, '0')}:${dateTime.minute.toString().padLeft(2, '0')}';
   }
 }

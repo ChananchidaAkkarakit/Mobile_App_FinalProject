@@ -4,18 +4,26 @@ import 'package:flutter_svg/flutter_svg.dart';
 import 'package:mobile_app/feature/auth/view/login_screen.dart';
 import 'package:mobile_app/feature/student/profile/profile_screen.dart';
 import 'package:mobile_app/feature/student/turn_in/turn_in_screen.dart';
-import 'package:mobile_app/feature/student/history/completed_screen.dart';
+import 'package:mobile_app/feature/student/history/completedHistoryScreen.dart';
 import 'package:mobile_app/feature/student/notification/notification_screen.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:app_links/app_links.dart';
+import 'package:supabase_flutter/supabase_flutter.dart';
 import 'package:mobile_app/feature/student/qrcode_from/FormPage_screen.dart';
+import 'package:realtime_client/realtime_client.dart';
 
+RealtimeChannel? _notiChan;
+String? _authUserId; // auth.uid() ของนักศึกษา
 
 class StudentHomeScreen extends StatefulWidget {
   final String name;
   final String date;
-  
-  const StudentHomeScreen({this.name = 'Buranon', this.date = 'Feb 1', super.key});
+
+  const StudentHomeScreen({
+    this.name = 'Buranon',
+    this.date = 'Feb 1',
+    super.key,
+  });
 
   @override
   State<StudentHomeScreen> createState() => _StudentHomeScreenState();
@@ -25,67 +33,301 @@ class _StudentHomeScreenState extends State<StudentHomeScreen> {
   bool showNotification = false;
   final AppLinks _appLinks = AppLinks();
   List<NotificationData> notifications = [];
-
   Set<String> readNotificationIds = {};
 
-@override
-void initState() {
-  super.initState();
-  loadNotificationStatus();
+  Set<String> newlyAddedNotificationIds = {}; // 👈 เพิ่มอันนี้
 
-  _appLinks.uriLinkStream.listen((Uri? uri) {
-    if (uri != null && uri.scheme == 'myapp') {
-      final id = uri.queryParameters['id']; // ✅ ดึง id จาก query ไม่ใช่ pathSegments
-      if (id != null && context.mounted) {
-        Navigator.push(
-          context,
-          MaterialPageRoute(
-            builder: (_) => FormPage(id: id),
-          ),
-        );
-      }
+  // เพิ่มสำหรับดึงจาก DB
+  String? _studentId;
+  String _displayName = '-';
+  bool _loading = true;
+
+  String _fmtShort(DateTime dt) =>
+      '${dt.year % 100}/${dt.month.toString().padLeft(2, '0')}/${dt.day.toString().padLeft(2, '0')} '
+      '${dt.hour.toString().padLeft(2, '0')}:${dt.minute.toString().padLeft(2, '0')}';
+
+  String _firstGivenName(String? raw) {
+    if (raw == null) return '';
+    var s = raw.trim();
+    if (s.isEmpty) return '';
+    if (s.contains(',')) {
+      final parts = s.split(',');
+      if (parts.length >= 2) s = parts[1].trim();
     }
-  });
-}
+    s = s.replaceAll(RegExp(r'\s+'), ' ');
+    const honorifics = {
+      'mr',
+      'mrs',
+      'ms',
+      'miss',
+      'dr',
+      'prof',
+      'sir',
+      'madam',
+    };
+    for (final token in s.split(' ')) {
+      final t = token.trim();
+      if (t.isEmpty) continue;
+      final low = t.toLowerCase().replaceAll('.', '');
+      if (!honorifics.contains(low)) return t;
+    }
+    return s.split(' ').first;
+  }
 
-Future<void> loadNotificationStatus() async {
-  final prefs = await SharedPreferences.getInstance();
-  final readIds = prefs.getStringList('read_notifications') ?? [];
-  
+  @override
+  void dispose() {
+    _notiChan?.unsubscribe();
+    super.dispose();
+  }
 
-  setState(() {
-    readNotificationIds = readIds.toSet();
+  @override
+  void initState() {
+    super.initState();
+    _bootstrap();
+    _loadNotifications(); // 👈 เรียกตัวใหม่แทน loadNotificationStatus()
 
-    notifications = [
-      NotificationData(
-        id: 'noti1', // ✅ ต้องไม่ซ้ำ
-        icon: Icons.assignment,
-        title: '${widget.name} Returned an assignment',
-        subtitle: 'Due Feb 1',
+    _appLinks.uriLinkStream.listen((Uri? uri) {
+      if (!mounted) return;
+      if (uri != null && uri.scheme == 'myapp') {
+        final id = uri.queryParameters['id'];
+        if (id != null) {
+          Navigator.push(
+            context,
+            MaterialPageRoute(builder: (_) => FormPage(id: id)),
+          );
+        }
+      }
+    });
+  }
+
+  Future<void> _bootstrap() async {
+    final prefs = await SharedPreferences.getInstance();
+    final role = prefs.getString('role');
+    _studentId = prefs.getString('student_id');
+
+    if (role != 'student' || _studentId == null || _studentId!.isEmpty) {
+      if (!mounted) return;
+      Navigator.pushAndRemoveUntil(
+        context,
+        MaterialPageRoute(builder: (_) => const LoginScreen()),
+        (_) => false,
+      );
+      return;
+    }
+
+    try {
+      final row = await Supabase.instance.client
+          .from('users')
+          .select('name_eng, name_thai')
+          .eq('student_id', _studentId!)
+          .maybeSingle();
+
+      final fullName =
+          (row?['name_eng'] as String?) ??
+          (row?['name_thai'] as String?) ??
+          widget.name;
+
+      _displayName = _firstGivenName(fullName);
+    } catch (e) {
+      debugPrint('student home load name error: $e');
+      _displayName = _firstGivenName(widget.name);
+    } finally {
+      if (mounted) setState(() => _loading = false);
+    }
+  }
+
+  // ---- โหลดรายการแจ้งเตือนล่าสุด + subscribe realtime ----
+  Future<void> _loadNotifications() async {
+    final sp = Supabase.instance.client;
+
+    List<dynamic> rows = [];
+    try {
+      rows = await sp
+          .from('notification')
+          .select("""
+          notification_id,
+          created_at,
+          status,
+          target_role,
+          payload,
+          message:message_id ( name, body )   -- ถ้าอยากได้ type ด้วยก็เพิ่ม , type ตรงนี้ได้
+        """)
+          .eq('status', true)
+          .or('target_role.eq.student,target_role.eq.all')
+          .order('created_at', ascending: false)
+          .limit(50);
+
+      debugPrint('student notifications rows = ${rows.length}');
+    } catch (e) {
+      debugPrint('error loading student notifications: $e');
+    }
+
+    final mapped = <NotificationData>[];
+
+    for (final r in rows) {
+      final msg = r['message'] as Map<String, dynamic>?;
+      final msgName = msg?['name'] as String? ?? 'Notification';
+      final msgBody = msg?['body'] as String? ?? '';
+
+      final createdAtStr = r['created_at'] as String?;
+      final createdAt =
+          DateTime.tryParse(createdAtStr ?? '')?.toLocal() ?? DateTime.now();
+
+      mapped.add(
+        NotificationData(
+          id: r['notification_id'] as String,
+          icon: Icons.campaign,
+          title: msgName,
+          subtitle: msgBody.isNotEmpty ? msgBody : _fmtShort(createdAt),
+          timestamp: createdAt,
+          payload: r['payload'] as Map<String, dynamic>?,
+        ),
+      );
+    }
+
+    mapped.sort((a, b) => b.timestamp.compareTo(a.timestamp));
+
+    final prefs = await SharedPreferences.getInstance();
+    final readIds = prefs.getStringList('read_notifications') ?? [];
+
+    if (!mounted) return;
+    setState(() {
+      notifications = mapped;
+      readNotificationIds = readIds.toSet();
+    });
+
+    _subscribeRealtimeNotificationBroadcast();
+  }
+
+  void _subscribeRealtimeNotificationBroadcast() {
+    final sp = Supabase.instance.client;
+
+    _notiChan?.unsubscribe();
+    _notiChan = sp.channel('student_noti_broadcast')
+      ..onPostgresChanges(
+        event: PostgresChangeEvent.insert,
+        schema: 'public',
+        table: 'notification',
+        callback: (payload) async {
+          try {
+            final targetRole = payload.newRecord['target_role'] as String?;
+            if (targetRole != 'student' && targetRole != 'all') return;
+
+            final newId = payload.newRecord['notification_id'] as String?;
+            if (newId == null) return;
+
+            final row = await sp
+                .from('notification')
+                .select("""
+                notification_id,
+                created_at,
+                status,
+                target_role,
+                payload,
+                message:message_id ( name, body )
+              """)
+                .eq('notification_id', newId)
+                .maybeSingle();
+
+            if (row == null) return;
+
+            final msg = row['message'] as Map<String, dynamic>?;
+            final msgName = msg?['name'] as String? ?? 'Notification';
+            final msgBody = msg?['body'] as String? ?? '';
+
+            final createdAtStr = row['created_at'] as String?;
+            final createdAt =
+                DateTime.tryParse(createdAtStr ?? '')?.toLocal() ??
+                DateTime.now();
+
+            final item = NotificationData(
+              id: row['notification_id'] as String,
+              icon: Icons.campaign,
+              title: msgName,
+              subtitle: msgBody.isNotEmpty ? msgBody : _fmtShort(createdAt),
+              timestamp: createdAt,
+              payload: row['payload'] as Map<String, dynamic>?,
+            );
+
+            if (!mounted) return;
+            setState(() {
+              notifications = [item, ...notifications];
+              // ❌ ไม่เปิด popup เองแล้ว
+              // ✅ แค่บอกว่ามี noti ใหม่ → ให้กระดิ่งแดง
+              newlyAddedNotificationIds.add(item.id);
+            });
+
+            // ถ้าไม่อยากให้ snackbar เด้งก็ลบออกได้
+            ScaffoldMessenger.of(
+              context,
+            ).showSnackBar(SnackBar(content: Text(msgName)));
+          } catch (e) {
+            debugPrint('realtime student noti error: $e');
+          }
+        },
+      )
+      ..subscribe();
+  }
+
+  // เปิดหน้ารายละเอียดจาก payload (ใช้กับ snackbar / tap card แบบ Assignment Returned)
+  void _openNotificationDetailFromPayload(Map<String, dynamic>? payload) {
+    final subjectName =
+        (payload?['subject_name'] as String?) ?? 'Computer Engineering';
+    final teacherName = (payload?['teacher_name'] as String?) ?? '';
+    final submittedAt =
+        DateTime.tryParse((payload?['returned_at'] as String?) ?? '') ??
+        DateTime.now();
+
+    Navigator.push(
+      context,
+      MaterialPageRoute(
+        builder: (_) => NotificationScreen(
+          subject: subjectName,
+          teacherName: teacherName,
+          submitted: submittedAt,
+        ),
       ),
-      NotificationData(
-        id: 'noti2',
-        icon: Icons.assignment,
-        title: '${widget.name} Returned an assignment',
-        subtitle: 'Due Feb 10',
-      ),
-      NotificationData(
-        id: 'noti3', // ✅ ID ใหม่ แม้ subtitle เหมือนกับ noti2
-        icon: Icons.assignment,
-        title: '${widget.name} Returned an assignment',
-        subtitle: 'Due Feb 10', // 🔁 ซ้ำได้ ไม่เป็นไร
-      ),
-      NotificationData(
-        id: 'noti4', // เพิ่มอีกเพื่อทดสอบ
-        icon: Icons.assignment,
-        title: '${widget.name} Returned an assignment',
-        subtitle: 'Due Feb 15',
-      ),
-    ];
-  });
-}
+    );
+  }
 
+  Future<String> _getMessageId() async {
+    final sp = Supabase.instance.client;
 
+    // 1) เผื่อมีอยู่แล้ว – เช็คก่อน
+    final existing = await sp
+        .from('message')
+        .select('message_id')
+        .eq('name', 'Assignment Returned')
+        .maybeSingle();
+    if (existing != null) return existing['message_id'] as String;
+
+    // 2) upsert กันซ้ำ (DO NOTHING เมื่อชื่อซ้ำ) แล้วขอคืน message_id
+    final upserted = await sp
+        .from('message')
+        .upsert(
+          {
+            'name': 'Assignment Returned',
+            'body': 'Your assignment has been returned.',
+            'type': 'success',
+          },
+          onConflict: 'name',
+          ignoreDuplicates: true, // ← สำคัญ: ซ้ำแล้วไม่ error
+        )
+        .select('message_id')
+        .maybeSingle();
+
+    if (upserted != null) return upserted['message_id'] as String;
+
+    // 3) ถ้า upsert ทำ DO NOTHING จนไม่คืนแถว ให้ดึงอีกครั้ง
+    final row = await sp
+        .from('message')
+        .select('message_id')
+        .eq('name', 'Assignment Returned')
+        .single();
+    return row['message_id'] as String;
+  }
+
+  // mark-as-read: อัปเดต DB + เก็บใน prefs (ไม่เปลี่ยน UI)
   Future<void> markAsRead(String id) async {
     final prefs = await SharedPreferences.getInstance();
     readNotificationIds.add(id);
@@ -93,22 +335,33 @@ Future<void> loadNotificationStatus() async {
       'read_notifications',
       readNotificationIds.toList(),
     );
-    setState(() {}); // รีเฟรชหน้าจอ
+    if (mounted) setState(() {});
   }
 
   void toggleNotification() {
     setState(() {
       showNotification = !showNotification;
+      if (showNotification) {
+        // เปิด popup → ล้างสถานะกระดิ่งแดง
+        newlyAddedNotificationIds.clear();
+      }
     });
   }
 
   @override
   Widget build(BuildContext context) {
+    if (_loading) {
+      return const Scaffold(
+        body: SafeArea(child: Center(child: CircularProgressIndicator())),
+      );
+    }
+
     return Scaffold(
       backgroundColor: const Color(0xFFFFFFF9),
       body: SafeArea(
         child: Stack(
           children: [
+            // -------- UI เดิมทั้งหมด (ไม่แตะ) --------
             Padding(
               padding: const EdgeInsets.only(top: 30, left: 25, right: 25),
               child: Column(
@@ -127,7 +380,7 @@ Future<void> loadNotificationStatus() async {
                   ),
                   const SizedBox(height: 25),
                   Text(
-                    'Hello,\n${widget.name}',
+                    'Hello,\n$_displayName',
                     style: GoogleFonts.inter(
                       fontSize: 34,
                       fontStyle: FontStyle.italic,
@@ -137,14 +390,14 @@ Future<void> loadNotificationStatus() async {
                     ),
                   ),
                   const SizedBox(height: 35),
-                  buildButton(context, 'Profile', ProfileScreen()),
+                  buildButton(context, 'Profile', const ProfileScreen()),
                   const SizedBox(height: 20),
-                  buildButton(context, 'Turn in', TurnInScreen()),
+                  buildButton(context, 'Turn in', const TurnInScreen()),
                   const SizedBox(height: 20),
                   buildButton(
                     context,
                     'Completed\nAssignment',
-                    CompletedScreen(),
+                    const CompletedHistoryScreen(),
                     fontSize: 25,
                   ),
                   const SizedBox(height: 40),
@@ -180,12 +433,11 @@ Future<void> loadNotificationStatus() async {
                       ),
                     ),
                   ),
-                  // const SizedBox(height: 0),
                 ],
               ),
             ),
 
-            // ไอคอนอื่น ๆ
+            // ไอคอนตกแต่งและกระดิ่ง (เดิม)
             Positioned(
               top: 230,
               right: 70,
@@ -217,7 +469,6 @@ Future<void> loadNotificationStatus() async {
               ),
             ),
 
-            // ปุ่มกระดิ่ง
             Positioned(
               top: 90,
               right: 30,
@@ -228,16 +479,21 @@ Future<void> loadNotificationStatus() async {
                   child: SvgPicture.asset(
                     showNotification
                         ? 'assets/icons/notification_bell_solid.svg'
+                        : newlyAddedNotificationIds.isNotEmpty
+                        ? 'assets/icons/notification_bell_new.svg' // 👈 bell แบบมีจุด/แดง
                         : 'assets/icons/notification_bell.svg',
                     width: 35,
                     height: 35,
-                    color: const Color(0xFF133E87),
+                    color: showNotification
+                        ? const Color(0xFF133E87)
+                        : newlyAddedNotificationIds.isNotEmpty
+                        ? const Color(0xFF871313) // สีแดงตอนมี noti ใหม่
+                        : const Color(0xFF133E87),
                   ),
                 ),
               ),
             ),
 
-            // Popup แจ้งเตือน (จะไม่บังทั้งหน้าจอ)
             if (showNotification)
               Positioned(
                 top: 130,
@@ -246,8 +502,8 @@ Future<void> loadNotificationStatus() async {
                   elevation: 10,
                   borderRadius: BorderRadius.circular(16),
                   child: Container(
-                    width: 300, // กว้างขึ้น
-                    height: 450, // สูงขึ้น
+                    width: 300,
+                    height: 450,
                     decoration: BoxDecoration(
                       color: const Color(0xFF133E87),
                       borderRadius: BorderRadius.circular(10),
@@ -274,8 +530,6 @@ Future<void> loadNotificationStatus() async {
                           ),
                         ),
                         const Divider(height: 1, color: Colors.white24),
-
-                        // ✅ Scrollable content
                         Expanded(
                           child: ScrollbarTheme(
                             data: ScrollbarThemeData(
@@ -291,13 +545,13 @@ Future<void> loadNotificationStatus() async {
                                 thumbVisibility: true,
                                 child: SingleChildScrollView(
                                   child: Column(
-                                    children: notifications.map((noti) {
+                                    children: notifications.map((n) {
                                       return HoverableNotificationItem(
-                                        data: noti,
+                                        data: n,
                                         isRead: readNotificationIds.contains(
-                                          noti.id,
+                                          n.id,
                                         ),
-                                        onRead: () => markAsRead(noti.id),
+                                        onRead: () => markAsRead(n.id),
                                       );
                                     }).toList(),
                                   ),
@@ -369,26 +623,30 @@ Future<void> loadNotificationStatus() async {
   }
 }
 
-// วางไว้ก่อน HoverableNotificationItem
+// ----- Notification models/widgets (เพิ่ม payload, ไม่ยุ่งเลย์เอาต์) -----
+// ----- Notification models/widgets (เพิ่ม payload, ไม่ยุ่งเลย์เอาต์) -----
 class NotificationData {
   final String id;
   final IconData icon;
   final String title;
   final String subtitle;
+  final DateTime timestamp; // ใช้ sort ใหม่/เก่า
+  final Map<String, dynamic>? payload; // ใช้ตอนเปิดรายละเอียด
 
   NotificationData({
     required this.id,
     required this.icon,
     required this.title,
     required this.subtitle,
+    required this.timestamp,
+    this.payload,
   });
 }
 
-// widget สำหรับ ListTile ที่มีเอฟเฟกต์ hover (แสดงสีขาวโปร่งแสงเมื่อเม้าส์ชี้)
 class HoverableNotificationItem extends StatefulWidget {
   final NotificationData data;
   final bool isRead;
-  final Function onRead;
+  final Future<void> Function() onRead; // << ให้รองรับ async
 
   const HoverableNotificationItem({
     required this.data,
@@ -405,12 +663,43 @@ class HoverableNotificationItem extends StatefulWidget {
 class _HoverableNotificationItemState extends State<HoverableNotificationItem> {
   bool isHovered = false;
 
-  void markAsRead() {
-    if (!widget.isRead) widget.onRead(); // บอก parent ว่าอ่านแล้ว
-    Navigator.push(
-      context,
-      MaterialPageRoute(builder: (context) => NotificationScreen()),
-    );
+  Future<void> _handleTap() async {
+    if (!widget.isRead) await widget.onRead();
+
+    final payload = widget.data.payload ?? {};
+    final subjectName = payload['subject_name'] as String?;
+    final returnedAtStr = payload['returned_at'] as String?;
+    final returnedAt = DateTime.tryParse(returnedAtStr ?? '');
+
+    if (subjectName != null && returnedAt != null) {
+      // ✅ Assignment Returned → ไปหน้า NotificationScreen เดิม
+      final teacherName = (payload['teacher_name'] as String?) ?? '';
+      Navigator.push(
+        context,
+        MaterialPageRoute(
+          builder: (context) => NotificationScreen(
+            subject: subjectName,
+            teacherName: teacherName,
+            submitted: returnedAt,
+          ),
+        ),
+      );
+    } else {
+      // ✅ System/Admin Notification → แสดง dialog ธรรมดา
+      showDialog(
+        context: context,
+        builder: (_) => AlertDialog(
+          title: Text(widget.data.title),
+          content: Text(widget.data.subtitle),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(context),
+              child: const Text('OK'),
+            ),
+          ],
+        ),
+      );
+    }
   }
 
   @override
@@ -419,7 +708,7 @@ class _HoverableNotificationItemState extends State<HoverableNotificationItem> {
       onEnter: (_) => setState(() => isHovered = true),
       onExit: (_) => setState(() => isHovered = false),
       child: GestureDetector(
-        onTap: markAsRead,
+        onTap: _handleTap,
         child: Container(
           color: isHovered ? Colors.white.withOpacity(0.1) : Colors.transparent,
           height: 70,
